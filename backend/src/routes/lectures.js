@@ -1,5 +1,4 @@
-
-const express = require("express");
+﻿const express = require("express");
 const pool = require("../config/database");
 const requireAuth = require("../middleware/requireAuth");
 
@@ -42,8 +41,12 @@ router.post("/module/:moduleId", async (req, res) => {
     return res.status(401).json({ message: "User ID is required" });
   }
 
-  if (!title || !title.trim()) {
+  if (typeof title !== "string" || !title.trim()) {
     return res.status(400).json({ message: "Lecture title is required" });
+  }
+
+  if (typeof topic !== "string") {
+    return res.status(400).json({ message: "Lecture topic must be text" });
   }
 
   try {
@@ -81,9 +84,7 @@ router.put("/:lectureId", async (req, res) => {
   const { title, topic = "", lecture_date } = req.body;
 
   if (!userId) {
-    return res.status(401).json({
-      message: "User ID is required",
-    });
+    return res.status(401).json({ message: "User ID is required" });
   }
 
   if (typeof title !== "string" || !title.trim()) {
@@ -134,6 +135,7 @@ router.put("/:lectureId", async (req, res) => {
   }
 });
 
+// Get a lecture owned by the authenticated user.
 router.get("/:lectureId", async (req, res) => {
   const userId = req.auth.userId;
 
@@ -214,7 +216,8 @@ router.get("/:lectureId/notes", async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT id, lecture_id, title, content, created_at, updated_at
+      `SELECT id, client_uuid, lecture_id, title, content,
+              created_at, updated_at
        FROM notes
        WHERE lecture_id = $1 AND user_id = $2
        ORDER BY created_at DESC`,
@@ -228,17 +231,42 @@ router.get("/:lectureId/notes", async (req, res) => {
   }
 });
 
-// Save an annotation for a lecture.
+// Save an annotation. client_uuid makes offline retries safe.
 router.post("/:lectureId/notes", async (req, res) => {
   const userId = req.auth.userId;
   const { title, content = "" } = req.body;
+
+  let clientUuid = null;
+
+  if (req.body.client_uuid !== undefined &&
+      req.body.client_uuid !== null) {
+    if (
+      typeof req.body.client_uuid !== "string" ||
+      !req.body.client_uuid.trim() ||
+      req.body.client_uuid.trim().length > 100
+    ) {
+      return res.status(400).json({
+        message: "A valid client_uuid is required",
+      });
+    }
+
+    clientUuid = req.body.client_uuid.trim();
+  }
 
   if (!userId) {
     return res.status(401).json({ message: "User ID is required" });
   }
 
-  if (!title || !title.trim()) {
-    return res.status(400).json({ message: "Annotation title is required" });
+  if (typeof title !== "string" || !title.trim()) {
+    return res.status(400).json({
+      message: "Annotation title is required",
+    });
+  }
+
+  if (typeof content !== "string") {
+    return res.status(400).json({
+      message: "Note content must be text",
+    });
   }
 
   try {
@@ -254,22 +282,67 @@ router.post("/:lectureId/notes", async (req, res) => {
       return res.status(404).json({ message: "Lecture not found" });
     }
 
-    const result = await pool.query(
-      `INSERT INTO notes (user_id, lecture_id, title, content)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, lecture_id, title, content, created_at, updated_at`,
-      [userId, req.params.lectureId, title.trim(), content]
+    // Keep compatibility with older clients that do not send client_uuid.
+    if (!clientUuid) {
+      const result = await pool.query(
+        `INSERT INTO notes (user_id, lecture_id, title, content)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, client_uuid, lecture_id, title, content,
+                   created_at, updated_at`,
+        [userId, req.params.lectureId, title.trim(), content]
+      );
+
+      return res.status(201).json(result.rows[0]);
+    }
+
+    // Insert once. If the same user/client_uuid already exists,
+    // the unique index prevents a duplicate note.
+    const insertResult = await pool.query(
+      `INSERT INTO notes
+         (user_id, lecture_id, title, content, client_uuid)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id, client_uuid)
+         WHERE client_uuid IS NOT NULL
+       DO NOTHING
+       RETURNING id, client_uuid, lecture_id, title, content,
+                 created_at, updated_at`,
+      [
+        userId,
+        req.params.lectureId,
+        title.trim(),
+        content,
+        clientUuid,
+      ]
     );
 
-    res.status(201).json(result.rows[0]);
+    if (insertResult.rowCount) {
+      return res.status(201).json(insertResult.rows[0]);
+    }
+
+    // The note already exists. Return it so the phone can mark
+    // its queued copy as synchronized.
+    const existingResult = await pool.query(
+      `SELECT id, client_uuid, lecture_id, title, content,
+              created_at, updated_at
+       FROM notes
+       WHERE user_id = $1 AND client_uuid = $2`,
+      [userId, clientUuid]
+    );
+
+    if (!existingResult.rowCount) {
+      return res.status(409).json({
+        message: "Could not confirm the existing offline note",
+      });
+    }
+
+    res.status(200).json(existingResult.rows[0]);
   } catch (error) {
     console.error("Create annotation error:", error);
     res.status(500).json({ message: "Could not save annotation" });
   }
 });
 
-
- // Update a saved annotation owned by the authenticated user.
+// Update a saved annotation owned by the authenticated user.
 router.put("/notes/:noteId", async (req, res) => {
   const userId = req.auth.userId;
   const { title, content = "" } = req.body;
@@ -302,7 +375,7 @@ router.put("/notes/:noteId", async (req, res) => {
          AND n.id = $3
          AND n.user_id = $4
          AND m.user_id = $4
-       RETURNING n.id, n.lecture_id, n.title,
+       RETURNING n.id, n.client_uuid, n.lecture_id, n.title,
                  n.content, n.created_at, n.updated_at`,
       [title.trim(), content.trim(), req.params.noteId, userId]
     );
@@ -322,7 +395,7 @@ router.put("/notes/:noteId", async (req, res) => {
   }
 });
 
-
+// Delete a saved annotation owned by the user.
 router.delete("/notes/:noteId", async (req, res) => {
   const userId = req.auth.userId;
 
@@ -344,13 +417,17 @@ router.delete("/notes/:noteId", async (req, res) => {
     );
 
     if (!result.rowCount) {
-      return res.status(404).json({ message: "Annotation not found" });
+      return res.status(404).json({
+        message: "Annotation not found",
+      });
     }
 
     res.json({ message: "Annotation deleted successfully" });
   } catch (error) {
     console.error("Delete annotation error:", error);
-    res.status(500).json({ message: "Could not delete annotation" });
+    res.status(500).json({
+      message: "Could not delete annotation",
+    });
   }
 });
 

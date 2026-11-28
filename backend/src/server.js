@@ -96,6 +96,21 @@ async function initializeDatabase() {
     )
   `);
 
+  // Add a stable client-generated ID for offline note synchronization.
+  // Existing notes remain valid because this column is nullable.
+  await pool.query(`
+    ALTER TABLE notes
+    ADD COLUMN IF NOT EXISTS client_uuid TEXT
+  `);
+
+  // Prevent the same user's offline note from being inserted twice.
+  // Multiple existing notes with NULL client_uuid remain allowed.
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS notes_user_client_uuid_unique
+    ON notes (user_id, client_uuid)
+    WHERE client_uuid IS NOT NULL
+  `);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS resources (
       id BIGSERIAL PRIMARY KEY,
@@ -140,7 +155,7 @@ async function initializeDatabase() {
     )
   `);
 
-  console.log("LectureLens database tables are ready.");
+  console.log("LectureLens database tables and migrations are ready.");
 }
 
 const PORT = process.env.PORT || 5000;

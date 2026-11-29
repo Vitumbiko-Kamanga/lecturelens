@@ -17,6 +17,17 @@ import {
   View,
 } from "react-native";
 import { api } from "../../services/api";
+import { useUser } from "@clerk/expo";
+import * as Network from "expo-network";
+
+import {
+  getCachedNotes,
+  cacheNotes,
+  saveOfflineNote,
+  syncPendingNotes,
+  mergeNotesWithPending,
+  updatePendingOfflineNote,
+} from "../../services/offlineNoteService";
 
 const NAVY = "#12325B";
 const GOLD = "#F2B544";
@@ -92,6 +103,9 @@ export default function ModulesSection({
   initialLectureId,
   onSelectedLectureChange,
 }) {
+  const { user } = useUser();
+  const userId = user?.id;
+
   const [modules, setModules] = useState([]);
   const [expandedModule, setExpandedModule] = useState(null);
   const [lecturesByModule, setLecturesByModule] = useState({});
@@ -190,7 +204,6 @@ export default function ModulesSection({
 
       setSelectedLecture(lecture);
 
-      // A new lecture starts with a closed, empty note editor.
       setNoteFormOpen(false);
       setTitle("");
       setContent("");
@@ -215,11 +228,66 @@ export default function ModulesSection({
       setSearchResults([]);
       setSearchError("");
 
+      // Load locally stored notes first so offline notes appear immediately.
       try {
-        const result = await api.listNotes(lecture.id);
-        setNotes(getItems(result, "notes"));
+        if (userId) {
+          const cached = await getCachedNotes(
+            userId,
+            lecture.id
+          );
+
+          const combined = await mergeNotesWithPending(
+            userId,
+            lecture.id,
+            cached
+          );
+
+          setNotes(combined);
+        }
+      } catch (offlineError) {
+        console.warn(
+          "[Offline Notes] Could not load cached notes:",
+          offlineError?.message || offlineError
+        );
+      }
+
+      // Only contact the server when the network is available.
+      try {
+        const network =
+          await Network.getNetworkStateAsync();
+
+        const online =
+          network.isConnected === true &&
+          network.isInternetReachable !== false;
+
+        if (online) {
+          const result = await api.listNotes(lecture.id);
+          const serverNotes = getItems(result, "notes");
+
+          if (userId) {
+            await cacheNotes(
+              userId,
+              lecture.id,
+              serverNotes
+            );
+
+            const combined =
+              await mergeNotesWithPending(
+                userId,
+                lecture.id,
+                serverNotes
+              );
+
+            setNotes(combined);
+          } else {
+            setNotes(serverNotes);
+          }
+        }
       } catch (err) {
-        setError(err.message || "Could not load notes.");
+        console.warn(
+          "[Offline Notes] Using locally stored notes:",
+          err?.message || err
+        );
       } finally {
         setNotesLoading(false);
       }
@@ -235,8 +303,63 @@ export default function ModulesSection({
         setRecordingsLoading(false);
       }
     },
-    [onSelectedLectureChange]
+    [onSelectedLectureChange, userId]
   );
+  // Synchronize offline notes when internet connectivity returns.
+  useEffect(() => {
+    if (!userId) return;
+
+    const subscription =
+      Network.addNetworkStateListener((state) => {
+        const online =
+          state.isConnected === true &&
+          state.isInternetReachable !== false;
+
+        if (!online) return;
+
+        syncPendingNotes(userId, api)
+          .then(async (syncResult) => {
+            if (
+              syncResult.synced > 0 &&
+              selectedLecture
+            ) {
+              const result = await api.listNotes(
+                selectedLecture.id
+              );
+
+              const serverNotes = getItems(
+                result,
+                "notes"
+              );
+
+              await cacheNotes(
+                userId,
+                selectedLecture.id,
+                serverNotes
+              );
+
+              const combined =
+                await mergeNotesWithPending(
+                  userId,
+                  selectedLecture.id,
+                  serverNotes
+                );
+
+              setNotes(combined);
+            }
+          })
+          .catch((syncError) => {
+            console.warn(
+              "[Offline Notes] Network sync will retry:",
+              syncError?.message || syncError
+            );
+          });
+      });
+
+    return () => {
+      subscription.remove();
+    };
+  }, [userId, selectedLecture]);
 
   // Automatically open a lecture requested by the Home screen.
   useEffect(() => {
@@ -682,6 +805,14 @@ export default function ModulesSection({
       return;
     }
 
+    if (!userId) {
+      Alert.alert(
+        "Sign in required",
+        "Please sign in before saving a note."
+      );
+      return;
+    }
+
     setSaving(true);
 
     try {
@@ -690,12 +821,59 @@ export default function ModulesSection({
         content: content.trim(),
       };
 
-      if (editingNoteId !== null) {
-        const result = await api.updateNote(editingNoteId, noteData);
+      // Editing a note already saved on the phone.
+      if (
+        editingNoteId !== null &&
+        String(editingNoteId).startsWith("local:")
+      ) {
+        const currentNote = notes.find(
+          (note) =>
+            String(note.id) === String(editingNoteId)
+        );
+
+        if (!currentNote?.client_uuid) {
+          throw new Error(
+            "Could not identify the offline note."
+          );
+        }
+
+        await updatePendingOfflineNote(
+          userId,
+          selectedLecture.id,
+          currentNote.client_uuid,
+          noteData
+        );
+
+        const cached = await getCachedNotes(
+          userId,
+          selectedLecture.id
+        );
+
+        const combined = await mergeNotesWithPending(
+          userId,
+          selectedLecture.id,
+          cached
+        );
+
+        setNotes(combined);
+
+        Alert.alert(
+          "Updated on this device",
+          "Your note is saved and will sync when internet returns."
+        );
+      } else if (editingNoteId !== null) {
+        // Existing server notes still use the online update route.
+        const result = await api.updateNote(
+          editingNoteId,
+          noteData
+        );
+
         const updatedNote = result?.note || result;
 
         if (!updatedNote?.id) {
-          throw new Error("The updated note was not returned by the server.");
+          throw new Error(
+            "The updated note was not returned by the server."
+          );
         }
 
         setNotes((previous) =>
@@ -708,17 +886,64 @@ export default function ModulesSection({
 
         Alert.alert("Updated", "Your note has been updated.");
       } else {
-        const result = await api.createNote(selectedLecture.id, noteData);
-        const savedNote = result?.note || result;
+        // Save to local storage first. Do not wait for the server.
+        const localNote = await saveOfflineNote(
+          userId,
+          selectedLecture.id,
+          noteData
+        );
 
-        if (savedNote?.id) {
-          setNotes((previous) => [savedNote, ...previous]);
-        } else {
-          const refreshed = await api.listNotes(selectedLecture.id);
-          setNotes(getItems(refreshed, "notes"));
-        }
+        setNotes((previous) => [
+          localNote,
+          ...previous.filter(
+            (note) =>
+              note.client_uuid !== localNote.client_uuid
+          ),
+        ]);
 
-        Alert.alert("Saved", "Your note has been saved.");
+        Alert.alert(
+          "Saved on this device",
+          "Your note is saved. It will synchronize when internet is available."
+        );
+
+        // Try synchronization in the background.
+        syncPendingNotes(userId, api)
+          .then(async (syncResult) => {
+            if (
+              syncResult.synced > 0 &&
+              selectedLecture
+            ) {
+              const result = await api.listNotes(
+                selectedLecture.id
+              );
+
+              const serverNotes = getItems(
+                result,
+                "notes"
+              );
+
+              await cacheNotes(
+                userId,
+                selectedLecture.id,
+                serverNotes
+              );
+
+              const combined =
+                await mergeNotesWithPending(
+                  userId,
+                  selectedLecture.id,
+                  serverNotes
+                );
+
+              setNotes(combined);
+            }
+          })
+          .catch((syncError) => {
+            console.warn(
+              "[Offline Notes] Background sync will retry:",
+              syncError?.message || syncError
+            );
+          });
       }
 
       LayoutAnimation.configureNext(
@@ -731,14 +956,15 @@ export default function ModulesSection({
       setNoteFormOpen(false);
     } catch (err) {
       Alert.alert(
-        editingNoteId !== null ? "Could not update note" : "Could not save note",
+        editingNoteId !== null
+          ? "Could not update note"
+          : "Could not save note",
         err.message || "Please try again."
       );
     } finally {
       setSaving(false);
     }
   }
-
   function editNote(note) {
     LayoutAnimation.configureNext(
       LayoutAnimation.Presets.easeInEaseOut
